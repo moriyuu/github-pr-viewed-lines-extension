@@ -1,3 +1,3 @@
-# WXT + React
+# GitHub PR Viewed Lines
 
-This template should help get you started developing with React in WXT.
+![screenshot](screenshot.png)
