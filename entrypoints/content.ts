@@ -39,26 +39,72 @@ function parseFileLineCount(header: Element): number {
   return additions + deletions;
 }
 
-function isFileViewed(header: Element): boolean {
-  const btn = header.querySelector(
-    'button[class*="MarkAsViewedButton-module"]'
+function isFileViewed(header: Element): boolean | null {
+  const btn = header.querySelector('button[aria-pressed]');
+  if (!btn) return null;
+  return btn.getAttribute('aria-pressed') === 'true';
+}
+
+type FileEntry = { lines: number; viewed: boolean };
+
+// Keyed by pathDigest. GitHub renders file headers progressively, so the DOM
+// alone never holds every file; the embedded page data does.
+let files = new Map<string, FileEntry>();
+
+type DiffSummary = {
+  pathDigest: string;
+  linesChanged: number;
+  markedAsViewed: boolean;
+};
+
+function readEmbeddedFiles(): Map<string, FileEntry> {
+  const result = new Map<string, FileEntry>();
+  const script = document.querySelector(
+    'script[data-target="react-app.embeddedData"]'
   );
-  return btn?.getAttribute('aria-pressed') === 'true';
+  if (!script?.textContent) return result;
+
+  let route: { pullRequestUrl?: string; diffSummaries?: DiffSummary[] } | undefined;
+  try {
+    route = JSON.parse(script.textContent)?.payload?.pullRequestsChangesRoute;
+  } catch {
+    return result;
+  }
+  if (!route?.pullRequestUrl || !route.diffSummaries) return result;
+
+  // After client-side navigation the embedded data can belong to another PR.
+  const prPath = new URL(route.pullRequestUrl).pathname;
+  if (!location.pathname.startsWith(`${prPath}/`)) return result;
+
+  for (const s of route.diffSummaries) {
+    result.set(s.pathDigest, { lines: s.linesChanged, viewed: s.markedAsViewed });
+  }
+  return result;
+}
+
+function syncRenderedFiles(): void {
+  for (const header of document.querySelectorAll('[class*="diff-file-header"]')) {
+    const digest = header.closest('[id^="diff-"]')?.id.slice('diff-'.length);
+    if (!digest) continue;
+
+    const viewed = isFileViewed(header);
+    const entry = files.get(digest);
+    if (entry) {
+      if (viewed !== null) entry.viewed = viewed;
+    } else {
+      files.set(digest, { lines: parseFileLineCount(header), viewed: viewed ?? false });
+    }
+  }
 }
 
 function calculateTotals(): { viewedLines: number; totalLines: number } {
-  const headers = document.querySelectorAll(
-    '[class*="DiffFileHeader-module__diff-file-header"]'
-  );
+  syncRenderedFiles();
+
   let viewedLines = 0;
   let totalLines = 0;
-
-  for (const header of headers) {
-    const lines = parseFileLineCount(header);
+  for (const { lines, viewed } of files.values()) {
     totalLines += lines;
-    if (isFileViewed(header)) {
-      viewedLines += lines;
-    }
+    if (viewed) viewedLines += lines;
   }
 
   return { viewedLines, totalLines };
@@ -66,7 +112,7 @@ function calculateTotals(): { viewedLines: number; totalLines: number } {
 
 function createOrUpdateCounter(): void {
   const progressContainer = document.querySelector(
-    '[class*="ViewedFileProgress-module__ProgressContainer"]'
+    '[class*="ProgressContainer"]'
   );
   if (!progressContainer) return;
 
@@ -128,8 +174,8 @@ function setupObserver(): MutationObserver {
         for (const node of mutation.addedNodes) {
           if (
             node instanceof HTMLElement &&
-            (node.matches('[class*="DiffFileHeader-module"]') ||
-              node.querySelector('[class*="DiffFileHeader-module"]'))
+            (node.matches('[class*="diff-file-header"]') ||
+              node.querySelector('[class*="diff-file-header"]'))
           ) {
             debouncedUpdate();
             return;
@@ -155,7 +201,7 @@ function isOnPRFilesPage(): boolean {
 
 function waitForProgressContainer(timeoutMs = 10000): Promise<Element | null> {
   const existing = document.querySelector(
-    '[class*="ViewedFileProgress-module__ProgressContainer"]'
+    '[class*="ProgressContainer"]'
   );
   if (existing) return Promise.resolve(existing);
 
@@ -167,7 +213,7 @@ function waitForProgressContainer(timeoutMs = 10000): Promise<Element | null> {
 
     const observer = new MutationObserver(() => {
       const el = document.querySelector(
-        '[class*="ViewedFileProgress-module__ProgressContainer"]'
+        '[class*="ProgressContainer"]'
       );
       if (el) {
         clearTimeout(timeout);
@@ -193,6 +239,7 @@ async function init() {
   const container = await waitForProgressContainer();
   if (!container) return;
 
+  files = readEmbeddedFiles();
   createOrUpdateCounter();
   currentObserver = setupObserver();
 }
