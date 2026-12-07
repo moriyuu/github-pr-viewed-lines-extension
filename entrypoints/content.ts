@@ -39,8 +39,11 @@ function parseFileLineCount(header: Element): number {
   return additions + deletions;
 }
 
+// The rich/source diff SegmentedControl in the same header also uses aria-pressed.
+const VIEWED_BUTTON = 'button[aria-pressed]:not([class*="SegmentedControl"])';
+
 function isFileViewed(header: Element): boolean | null {
-  const btn = header.querySelector('button[aria-pressed]');
+  const btn = header.querySelector(VIEWED_BUTTON);
   if (!btn) return null;
   return btn.getAttribute('aria-pressed') === 'true';
 }
@@ -157,6 +160,7 @@ function setupObserver(): MutationObserver {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       createOrUpdateCounter();
+      paintSelection();
     }, 150);
   };
 
@@ -164,10 +168,19 @@ function setupObserver(): MutationObserver {
     for (const mutation of mutations) {
       if (
         mutation.type === 'attributes' &&
+        mutation.attributeName === 'data-targeted'
+      ) {
+        const el = mutation.target as Element;
+        if (el.getAttribute('data-targeted') === 'true') select(digestOf(el));
+        continue;
+      }
+
+      if (
+        mutation.type === 'attributes' &&
         mutation.attributeName === 'aria-pressed'
       ) {
         debouncedUpdate();
-        return;
+        continue;
       }
 
       if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
@@ -178,7 +191,7 @@ function setupObserver(): MutationObserver {
               node.querySelector('[class*="diff-file-header"]'))
           ) {
             debouncedUpdate();
-            return;
+            break;
           }
         }
       }
@@ -189,7 +202,7 @@ function setupObserver(): MutationObserver {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['aria-pressed'],
+    attributeFilter: ['aria-pressed', 'data-targeted'],
   });
 
   return observer;
@@ -240,13 +253,96 @@ async function init() {
   if (!container) return;
 
   files = readEmbeddedFiles();
+  const targeted = document.querySelector('[data-targeted="true"]');
+  select(targeted ? digestOf(targeted) : null);
   createOrUpdateCounter();
   currentObserver = setupObserver();
 }
 
+function isEditable(el: EventTarget | null): boolean {
+  return (
+    el instanceof HTMLElement &&
+    (el.isContentEditable || el.closest('input, textarea, select') !== null)
+  );
+}
+
+// Each file's diff is wrapped in a [data-targeted] element with id `diff-<pathDigest>`.
+const FILE_CONTAINER = '[data-targeted]';
+const SELECTED_ATTR = 'data-pr-lines-selected';
+
+let selectedDigest: string | null = null;
+
+function digestOf(fileContainer: Element): string {
+  return fileContainer.id.slice('diff-'.length);
+}
+
+function fileContainer(digest: string): Element | null {
+  return document.getElementById(`diff-${digest}`);
+}
+
+function paintSelection(): void {
+  for (const el of document.querySelectorAll(`[${SELECTED_ATTR}]`)) {
+    if (digestOf(el) !== selectedDigest) el.removeAttribute(SELECTED_ATTR);
+  }
+  if (selectedDigest) fileContainer(selectedDigest)?.setAttribute(SELECTED_ATTR, '');
+}
+
+function select(digest: string | null): void {
+  selectedDigest = digest;
+  paintSelection();
+}
+
+function handleFileClick(e: MouseEvent): void {
+  if (!(e.target instanceof Element)) return;
+  const container = e.target.closest(FILE_CONTAINER);
+  if (container) select(digestOf(container));
+}
+
+function nextUnviewedFile(digest: string): string | null {
+  syncRenderedFiles();
+  const order = [...files.keys()];
+  const i = order.indexOf(digest);
+  const candidates = i < 0 ? order : [...order.slice(i + 1), ...order.slice(0, i)];
+  return candidates.find((d) => !files.get(d)?.viewed) ?? null;
+}
+
+function handleViewedShortcut(e: KeyboardEvent): void {
+  if (e.key !== 'v' || e.repeat || e.isComposing) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (isEditable(e.target) || !isOnPRFilesPage() || !selectedDigest) return;
+
+  const digest = selectedDigest;
+  const btn = fileContainer(digest)?.querySelector<HTMLButtonElement>(
+    `[class*="diff-file-header"] ${VIEWED_BUTTON}`
+  );
+  if (!btn) return;
+
+  // Captured on window so the file tree's type-ahead never sees the key.
+  e.preventDefault();
+  e.stopPropagation();
+
+  const markingViewed = btn.getAttribute('aria-pressed') !== 'true';
+  btn.click();
+  if (!markingViewed) return;
+
+  const next = nextUnviewedFile(digest);
+  select(next);
+  // Same navigation as a file tree click, so files not rendered yet are reached too.
+  if (next) location.hash = `diff-${next}`;
+}
+
+function injectSelectionStyle(): void {
+  const style = document.createElement('style');
+  style.textContent = `[${SELECTED_ATTR}] { outline: 2px solid var(--fgColor-accent, #0969da); outline-offset: 2px; border-radius: 6px; }`;
+  document.head.append(style);
+}
+
 function main() {
+  injectSelectionStyle();
   init();
 
   document.addEventListener('turbo:load', () => init());
   window.addEventListener('popstate', () => init());
+  document.addEventListener('click', handleFileClick, { capture: true });
+  window.addEventListener('keydown', handleViewedShortcut, { capture: true });
 }
